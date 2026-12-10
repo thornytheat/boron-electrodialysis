@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "boron-electrodialysis"
+version = "0.1.0"
+description = "Order-invariant electrodialysis brine boron extraction and desalination calibration engine"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+boron-ed = "boron_electrodialysis.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
