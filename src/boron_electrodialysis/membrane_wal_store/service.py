@@ -17,7 +17,9 @@ from boron_electrodialysis.stack_shard_merge.contracts import (
 from boron_electrodialysis.voltage_accum.contracts import VoltageWeightState
 
 from .contracts import (
+    BatchContentConflictError,
     CommitReceipt,
+    CommitReplayEntry,
     LedgerStateSnapshot,
     RetractionReceipt,
     RevisionConflictError,
@@ -97,22 +99,38 @@ class MembraneWalStoreService:
                     "CREATE TABLE IF NOT EXISTS membrane_revisions ("
                     "revision INTEGER PRIMARY KEY, batch_key TEXT NOT NULL, status TEXT NOT NULL, "
                     "cell_count INTEGER NOT NULL, exact_signature_json TEXT NOT NULL, "
-                    "weights_json TEXT NOT NULL, reversal_count INTEGER NOT NULL, created_ts_ms INTEGER NOT NULL)"
+                    "weights_json TEXT NOT NULL, reversal_count INTEGER NOT NULL, "
+                    "polarity_reversed INTEGER NOT NULL DEFAULT 0, created_ts_ms INTEGER NOT NULL)"
                 )
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS stack_commits ("
                     "batch_key TEXT PRIMARY KEY, revision INTEGER NOT NULL, status TEXT NOT NULL, "
-                    "shard_json TEXT NOT NULL, report_json TEXT NOT NULL, created_ts_ms INTEGER NOT NULL)"
+                    "shard_json TEXT NOT NULL, report_json TEXT NOT NULL, created_ts_ms INTEGER NOT NULL, "
+                    "payload_fingerprint TEXT)"
                 )
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS fouling_holds ("
                     "id INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER NOT NULL, stack_id TEXT NOT NULL, "
                     "status TEXT NOT NULL, attenuation REAL NOT NULL, reason TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)"
                 )
+                # Forward migration for ledgers created by earlier snapshots.
+                rev_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(membrane_revisions)")}
+                if "polarity_reversed" not in rev_cols:
+                    self._conn.execute(
+                        "ALTER TABLE membrane_revisions ADD COLUMN polarity_reversed INTEGER NOT NULL DEFAULT 0"
+                    )
+                commit_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(stack_commits)")}
+                if "payload_fingerprint" not in commit_cols:
+                    self._conn.execute(
+                        "ALTER TABLE stack_commits ADD COLUMN payload_fingerprint TEXT"
+                    )
                 cnt = int(self._conn.execute("SELECT COUNT(*) FROM membrane_revisions WHERE revision = 0").fetchone()[0])
                 if cnt == 0:
                     self._conn.execute(
-                        "INSERT INTO membrane_revisions VALUES (0, '__genesis__', 'active', 0, ?, ?, 0, ?)",
+                        "INSERT INTO membrane_revisions "
+                        "(revision, batch_key, status, cell_count, exact_signature_json, weights_json, "
+                        "reversal_count, polarity_reversed, created_ts_ms) "
+                        "VALUES (0, '__genesis__', 'active', 0, ?, ?, 0, 0, ?)",
                         (json.dumps(list(ExactStackAccumulator().exact_key())), json.dumps([0.50, 0.30, 0.20]), int(time.time() * 1000)),
                     )
                 self._conn.execute("COMMIT")
@@ -137,6 +155,10 @@ class MembraneWalStoreService:
 
     def _receipt_from_row(self, batch_key: str, row: sqlite3.Row, replay: bool) -> CommitReceipt:
         rev = int(row["revision"])
+        try:
+            fingerprint = None if row["payload_fingerprint"] is None else str(row["payload_fingerprint"])
+        except (IndexError, KeyError):
+            fingerprint = None
         return CommitReceipt(
             batch_key=batch_key,
             revision=rev,
@@ -145,6 +167,7 @@ class MembraneWalStoreService:
             exact_signature=_parse_sig(str(row["exact_signature_json"])),
             weights=_parse_weights(str(row["weights_json"])),
             quarantined_stacks=self._quarantined_for_rev(rev),
+            payload_fingerprint=fingerprint,
         )
 
     def get_active_revision(self) -> int:
@@ -161,7 +184,8 @@ class MembraneWalStoreService:
         """Lookup an already committed batch key for idempotent replay."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT sc.revision, mr.weights_json, mr.exact_signature_json, mr.cell_count "
+                "SELECT sc.revision, mr.weights_json, mr.exact_signature_json, mr.cell_count, "
+                "sc.payload_fingerprint "
                 "FROM stack_commits sc JOIN membrane_revisions mr ON mr.revision = sc.revision "
                 "WHERE sc.batch_key = ? AND sc.status = 'committed'",
                 (batch_key,),
@@ -177,6 +201,8 @@ class MembraneWalStoreService:
         report: ReducedStackReport,
         weight_state: VoltageWeightState,
         decisions: Sequence[QuarantineDecision],
+        payload_fingerprint: str | None = None,
+        polarity_reversed: bool = False,
     ) -> CommitReceipt:
         """Atomically persist revision, stack shard, and fouling holds via BEGIN IMMEDIATE."""
         if not batch_key.strip():
@@ -185,11 +211,24 @@ class MembraneWalStoreService:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 existing = self._conn.execute(
-                    "SELECT sc.revision, sc.status, mr.weights_json, mr.exact_signature_json, mr.cell_count "
+                    "SELECT sc.revision, sc.status, sc.payload_fingerprint, "
+                    "mr.weights_json, mr.exact_signature_json, mr.cell_count "
                     "FROM stack_commits sc JOIN membrane_revisions mr ON mr.revision = sc.revision WHERE sc.batch_key = ?",
                     (batch_key,),
                 ).fetchone()
                 if existing is not None and existing["status"] == "committed":
+                    stored_fp = existing["payload_fingerprint"]
+                    if (
+                        payload_fingerprint is not None
+                        and stored_fp is not None
+                        and str(stored_fp) != str(payload_fingerprint)
+                    ):
+                        raise BatchContentConflictError(
+                            f"batch_key {batch_key!r} is already committed with different payload content",
+                            batch_key=batch_key,
+                            stored_fingerprint=str(stored_fp),
+                            submitted_fingerprint=str(payload_fingerprint),
+                        )
                     receipt = self._receipt_from_row(batch_key, existing, replay=True)
                     self._conn.execute("COMMIT")
                     return receipt
@@ -203,13 +242,20 @@ class MembraneWalStoreService:
 
                 now_ms = int(time.time() * 1000)
                 self._conn.execute(
-                    "INSERT INTO membrane_revisions VALUES (?, ?, 'active', ?, ?, ?, ?, ?)",
+                    "INSERT INTO membrane_revisions "
+                    "(revision, batch_key, status, cell_count, exact_signature_json, weights_json, "
+                    "reversal_count, polarity_reversed, created_ts_ms) "
+                    "VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?)",
                     (allocated_revision, batch_key, report.cell_count, json.dumps(list(report.exact_signature)),
-                     json.dumps(list(weight_state.weights)), weight_state.reversal_count, now_ms),
+                     json.dumps(list(weight_state.weights)), weight_state.reversal_count,
+                     1 if polarity_reversed else 0, now_ms),
                 )
                 self._conn.execute(
-                    "INSERT OR REPLACE INTO stack_commits VALUES (?, ?, 'committed', ?, ?, ?)",
-                    (batch_key, allocated_revision, serialize_accumulator(shard), json.dumps(report.to_dict()), now_ms),
+                    "INSERT OR REPLACE INTO stack_commits "
+                    "(batch_key, revision, status, shard_json, report_json, created_ts_ms, payload_fingerprint) "
+                    "VALUES (?, ?, 'committed', ?, ?, ?, ?)",
+                    (batch_key, allocated_revision, serialize_accumulator(shard), json.dumps(report.to_dict()),
+                     now_ms, payload_fingerprint),
                 )
                 quarantined: list[str] = []
                 for dec in decisions:
@@ -250,6 +296,7 @@ class MembraneWalStoreService:
         reason: str = "late_shard_retraction",
         updated_report: ReducedStackReport | None = None,
         weight_state: VoltageWeightState | None = None,
+        allocated_revision: int | None = None,
     ) -> RetractionReceipt:
         """Mark an active batch commit retracted and return its exact shard delta."""
         with self._lock:
@@ -263,6 +310,10 @@ class MembraneWalStoreService:
                 retracted_shard = deserialize_accumulator(str(row["shard_json"]))
                 orig_rev = int(row["revision"])
                 retract_rev = self._next_rev()
+                if allocated_revision is not None and int(allocated_revision) != retract_rev:
+                    raise RevisionConflictError(
+                        f"allocated retraction revision {allocated_revision} != next {retract_rev}"
+                    )
                 self._conn.execute("UPDATE stack_commits SET status = 'retracted' WHERE batch_key = ?", (batch_key,))
                 self._conn.execute("UPDATE fouling_holds SET active = 0 WHERE revision = ?", (orig_rev,))
                 sig = list(updated_report.exact_signature if updated_report else ExactStackAccumulator().exact_key())
@@ -270,14 +321,81 @@ class MembraneWalStoreService:
                 rev_cnt = weight_state.reversal_count if weight_state else 0
                 cell_cnt = updated_report.cell_count if updated_report else 0
                 self._conn.execute(
-                    "INSERT INTO membrane_revisions VALUES (?, ?, 'active', ?, ?, ?, ?, ?)",
-                    (retract_rev, f"retract:{batch_key}", cell_cnt, json.dumps(sig), json.dumps(wts), rev_cnt, int(time.time() * 1000)),
+                    "INSERT INTO membrane_revisions "
+                    "(revision, batch_key, status, cell_count, exact_signature_json, weights_json, "
+                    "reversal_count, polarity_reversed, created_ts_ms) "
+                    "VALUES (?, ?, 'active', ?, ?, ?, ?, 0, ?)",
+                    (retract_rev, f"retract:{batch_key}", cell_cnt, json.dumps(sig), json.dumps(wts),
+                     rev_cnt, int(time.time() * 1000)),
                 )
                 self._conn.execute("COMMIT")
                 return RetractionReceipt(batch_key, orig_rev, retract_rev, retracted_shard, reason)
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def list_commit_replay_entries(
+        self,
+        exclude_batch_key: str | None = None,
+    ) -> tuple[CommitReplayEntry, ...]:
+        """List still-committed batches in revision order for exact state replay.
+
+        Each entry carries the losslessly serialized per-batch rational shard and
+        the persisted polarity flag so a retraction can rebuild statistics,
+        gradients, and the reversal decay rhythm without re-ingesting raw cells.
+        """
+        with self._lock:
+            if exclude_batch_key is None:
+                rows = self._conn.execute(
+                    "SELECT sc.batch_key, sc.revision, sc.shard_json, "
+                    "COALESCE(mr.polarity_reversed, 0) AS polarity_reversed "
+                    "FROM stack_commits sc JOIN membrane_revisions mr ON mr.revision = sc.revision "
+                    "WHERE sc.status = 'committed' ORDER BY sc.revision"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT sc.batch_key, sc.revision, sc.shard_json, "
+                    "COALESCE(mr.polarity_reversed, 0) AS polarity_reversed "
+                    "FROM stack_commits sc JOIN membrane_revisions mr ON mr.revision = sc.revision "
+                    "WHERE sc.status = 'committed' AND sc.batch_key <> ? ORDER BY sc.revision",
+                    (exclude_batch_key,),
+                ).fetchall()
+            return tuple(
+                CommitReplayEntry(
+                    batch_key=str(r["batch_key"]),
+                    revision=int(r["revision"]),
+                    shard=deserialize_accumulator(str(r["shard_json"])),
+                    polarity_reversed=int(r["polarity_reversed"]) == 1,
+                )
+                for r in rows
+            )
+
+    def list_fouling_rows_for_revisions(
+        self,
+        revisions: Sequence[int],
+    ) -> tuple[dict[str, object], ...]:
+        """Return persisted fouling decision rows for the given timeline revisions."""
+        rev_list = [int(r) for r in revisions]
+        if not rev_list:
+            return ()
+        placeholders = ",".join("?" for _ in rev_list)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT revision, stack_id, status, attenuation, reason, active "
+                f"FROM fouling_holds WHERE revision IN ({placeholders}) ORDER BY revision, id",
+                rev_list,
+            ).fetchall()
+            return tuple(
+                {
+                    "revision": int(r["revision"]),
+                    "stack_id": str(r["stack_id"]),
+                    "status": str(r["status"]),
+                    "attenuation": float(r["attenuation"]),
+                    "reason": str(r["reason"]),
+                    "active": int(r["active"]),
+                }
+                for r in rows
+            )
 
     def rollback_to_revision(self, target_revision: int) -> RollbackReceipt:
         """Roll back ledger to target_revision and deactivate superseded commits/holds."""

@@ -213,6 +213,43 @@ class StackShardMergeService:
         self._revision_snapshots[new_revision] = self._accumulator
         return self.finalize_report(self._accumulator)
 
+    def rebuild_from_entries(
+        self,
+        entries: Iterable[tuple[int, ExactStackAccumulator]],
+        terminal_revision: int,
+    ) -> ReducedStackReport:
+        """Rebuild the exact reducer by replaying surviving committed shards.
+
+        Used after a batch retraction when later healthy batches remain: unlike
+        subtracting only the retracted shard from the live accumulator, this
+        reconstructs every revision snapshot of the corrected timeline so later
+        rollbacks restore the same exact state. The replay touches only the
+        pre-aggregated rational shards (O(number of batches)), never the raw
+        cell stream, so accuracy is restored without a full raw recompute.
+        ``entries`` must be ordered by strictly ascending original revision.
+        """
+        self._accumulator = ExactStackAccumulator()
+        self._current_revision = 0
+        self._revision_snapshots = {0: ExactStackAccumulator()}
+        last_revision = 0
+        for revision, shard in entries:
+            revision = int(revision)
+            if revision <= self._current_revision:
+                raise ValueError(f"replay revisions must be strictly ascending, got {revision} after {self._current_revision}")
+            self._accumulator = self.merge_accumulators((self._accumulator, shard))
+            self._current_revision = revision
+            last_revision = revision
+            self._revision_snapshots[revision] = self._accumulator
+        terminal_revision = int(terminal_revision)
+        if terminal_revision < last_revision:
+            raise ValueError(
+                f"terminal retraction revision {terminal_revision} precedes last replayed revision {last_revision}"
+            )
+        if terminal_revision > self._current_revision:
+            self._current_revision = terminal_revision
+        self._revision_snapshots[terminal_revision] = self._accumulator
+        return self.finalize_report(self._accumulator)
+
     def rollback_to_revision(self, target_revision: int) -> ReducedStackReport:
         """Restore exact accumulator snapshot at target_revision and purge newer ones."""
         if target_revision not in self._revision_snapshots:

@@ -180,6 +180,86 @@ class DesaltVerifierService:
         is_bounded = (memory_ratio <= size_ratio * 2.2) and (bytes_per_cell <= 16_384.0)
         return LinearMemoryProbeReport(small_n, large_n, small_peak, large_peak, size_ratio, memory_ratio, bytes_per_cell, is_bounded)
 
+    def _run_reupload_retraction_scenario(
+        self,
+        rows: Sequence[BrineCellReading],
+        base_ts: int,
+    ) -> tuple[bool, bool, dict[str, object]]:
+        """Verify same-key content conflict, safe replay, and rhythm-correct rebuild."""
+        # Lazy import avoids the pipeline <-> verifier module cycle at import time.
+        from boron_electrodialysis.membrane_wal_store import BatchContentConflictError
+        from boron_electrodialysis.pipeline import ElectrodialysisPipeline
+
+        records_a = [item.to_dict() for item in rows[:6]]
+        records_b = [item.to_dict() for item in rows[6:12]]
+        corrected_b = [dict(item) for item in records_b]
+        corrected_b[0]["boron_mg_l"] = float(corrected_b[0]["boron_mg_l"]) + 120.0
+        window_cutoff = base_ts + 100_000
+
+        pipeline = ElectrodialysisPipeline(":memory:")
+        try:
+            a_res = pipeline.commit_stack_batch(
+                "fr-reupload-a", records_a, base_ts, window_cutoff,
+                expected_revision=0, polarity_reversed=False, micro_chunk_size=2,
+            )
+            b_res = pipeline.commit_stack_batch(
+                "fr-reupload-b", records_b, base_ts, window_cutoff,
+                expected_revision=1, polarity_reversed=True, micro_chunk_size=2,
+            )
+            conflict_blocked = False
+            try:
+                pipeline.commit_stack_batch(
+                    "fr-reupload-b", corrected_b, base_ts, window_cutoff,
+                    expected_revision=2, polarity_reversed=True, micro_chunk_size=2,
+                )
+            except BatchContentConflictError:
+                conflict_blocked = True
+
+            replay = pipeline.commit_stack_batch(
+                "fr-reupload-b", [dict(item) for item in records_b], base_ts, window_cutoff,
+                expected_revision=0, polarity_reversed=True, micro_chunk_size=2,
+            )
+            replay_idempotent = bool(
+                replay.get("idempotent_replay")
+                and replay["receipt"]["revision"] == b_res["receipt"]["revision"]
+            )
+            revision_after_replay = pipeline.store.get_active_revision()
+
+            ret = pipeline.retract_stack_batch(
+                "fr-reupload-b", reason="fault_replay_corrected_reupload"
+            )
+            report_matches = ret["report"]["exact_signature"] == a_res["report"]["exact_signature"]
+            weights_match = ret["weights"]["weights"] == list(
+                a_res["voltage_step"]["updated_weights"]
+            )
+            revision_coherent = (
+                pipeline.store.get_active_revision()
+                == ret["retraction"]["retraction_revision"]
+                == ret["weights"]["membrane_revision"]
+            )
+            rebuild_ok = bool(
+                conflict_blocked
+                and replay_idempotent
+                and revision_after_replay == 2
+                and report_matches
+                and weights_match
+                and ret["weights"]["reversal_count"] == 0
+                and revision_coherent
+            )
+            details: dict[str, object] = {
+                "content_conflict_blocked": conflict_blocked,
+                "same_content_replay_idempotent": replay_idempotent,
+                "replay_revision_unchanged": revision_after_replay == 2,
+                "retraction_report_matches_clean_a": report_matches,
+                "retraction_weights_match_clean_a_rhythm": weights_match,
+                "retraction_reversal_count": ret["weights"]["reversal_count"],
+                "retraction_revision_coherent": revision_coherent,
+                "rebuild_strategy": ret["rebuild"]["strategy"],
+            }
+            return conflict_blocked, rebuild_ok, details
+        finally:
+            pipeline.close()
+
     def run_fault_replay_suite(self) -> FaultReplayReport:
         """Exercise schedule parity, stale fencing, idempotency, retraction, and rollback."""
         base_ts = 1_733_700_000_000
@@ -234,11 +314,22 @@ class DesaltVerifierService:
         finally:
             store.close()
 
+        content_conflict_verified, rebuild_consistency, reupload_details = (
+            self._run_reupload_retraction_scenario(rows, base_ts)
+        )
+
         return FaultReplayReport(
             parity_passed=parity.all_match,
             stale_revision_blocked=stale_blocked and conflict_blocked,
             idempotent_replay_verified=idempotent_ok,
             retraction_exact_parity=retraction_exact,
             rollback_isolation_verified=rollback_ok,
-            details={"schedules_verified": len(parity.outcomes), "retraction_signature_match": retraction_exact, "rollback_target_revision": 1},
+            content_conflict_verified=content_conflict_verified,
+            retraction_rebuild_consistency=rebuild_consistency,
+            details={
+                "schedules_verified": len(parity.outcomes),
+                "retraction_signature_match": retraction_exact,
+                "rollback_target_revision": 1,
+                **reupload_details,
+            },
         )

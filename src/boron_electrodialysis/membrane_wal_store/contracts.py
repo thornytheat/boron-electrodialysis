@@ -15,6 +15,28 @@ class RevisionConflictError(StoreError):
     """Raised when optimistic concurrency expected_revision fails."""
 
 
+class BatchContentConflictError(RevisionConflictError):
+    """Raised when a committed batch key is reused with different payload content.
+
+    Same-key retries carrying the identical canonical payload are served as
+    idempotent replays; a changed value (corrected re-upload) must never be
+    silently merged or re-posted under the original batch number.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        batch_key: str | None = None,
+        stored_fingerprint: str | None = None,
+        submitted_fingerprint: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.batch_key = batch_key
+        self.stored_fingerprint = stored_fingerprint
+        self.submitted_fingerprint = submitted_fingerprint
+
+
 @dataclass(frozen=True)
 class CommitReceipt:
     """Receipt returned after committing or replaying a stack batch key."""
@@ -26,6 +48,7 @@ class CommitReceipt:
     exact_signature: tuple[int, str, str, str, str, str, str]
     weights: tuple[float, float, float]
     quarantined_stacks: tuple[str, ...] = field(default_factory=tuple)
+    payload_fingerprint: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Serialize commit receipt for HTTP and CLI responses."""
@@ -37,7 +60,18 @@ class CommitReceipt:
             "exact_signature": list(self.exact_signature),
             "weights": list(self.weights),
             "quarantined_stacks": list(self.quarantined_stacks),
+            "payload_fingerprint": self.payload_fingerprint,
         }
+
+
+@dataclass(frozen=True)
+class CommitReplayEntry:
+    """One still-active committed batch used to rebuild downstream state."""
+
+    batch_key: str
+    revision: int
+    shard: ExactStackAccumulator
+    polarity_reversed: bool = False
 
 
 @dataclass(frozen=True)

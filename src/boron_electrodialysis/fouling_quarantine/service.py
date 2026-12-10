@@ -245,3 +245,54 @@ class FoulingQuarantineService:
             if rev > target_revision:
                 del self._revision_history[rev]
         return dict(self._active_holds)
+
+    def rebuild_from_decision_rows(
+        self,
+        decision_rows: Iterable[Mapping[str, object]],
+        timeline_revisions: Sequence[int],
+        terminal_revision: int,
+    ) -> dict[str, QuarantineDecision]:
+        """Reconstruct the merged hard-hold set from persisted ledger decision rows.
+
+        After a batch retraction the ledger has deactivated that batch's hold
+        rows; replaying the surviving revisions' quarantine/attenuation rows in
+        revision order applies the same merge rule as live evaluation
+        (``quarantined`` adds a hard hold; a later ``attenuated`` verdict clears
+        it). A revision with only healthy stacks has no persisted rows but still
+        gets an empty history checkpoint so later rollbacks to that revision
+        work. Revision history is rebuilt and the terminal retraction revision
+        stamps the resulting hold map, making this service agree with the WAL
+        ledger.
+        """
+        self._active_holds: dict[str, QuarantineDecision] = {}
+        self._revision_history = {0: {}}
+        grouped: dict[int, list[Mapping[str, object]]] = {}
+        for row in decision_rows:
+            grouped.setdefault(int(row["revision"]), []).append(row)
+
+        for revision in sorted(int(rev) for rev in timeline_revisions):
+            for row in grouped.get(revision, ()):
+                stack_id = str(row["stack_id"])
+                status = str(row["status"])
+                if status == "quarantined":
+                    self._active_holds[stack_id] = QuarantineDecision(
+                        stack_id=stack_id,
+                        membrane_revision=revision,
+                        status="quarantined",
+                        attenuation=float(row.get("attenuation", 0.0) or 0.0),
+                        mean_resistance_ohm_cm2=0.0,
+                        mean_conductivity_ms_cm=0.0,
+                        robust_zscore=0.0,
+                        conductivity_weight=0.0,
+                        reason=str(row.get("reason", "severe_membrane_fouling_outlier")),
+                    )
+                elif stack_id in self._active_holds:
+                    # A later moderate verdict supersedes a hard hold; healthy
+                    # revisions simply carry no persisted decision rows.
+                    del self._active_holds[stack_id]
+            self._active_revision = revision
+            self._revision_history[revision] = dict(self._active_holds)
+
+        self._active_revision = int(terminal_revision)
+        self._revision_history[int(terminal_revision)] = dict(self._active_holds)
+        return dict(self._active_holds)

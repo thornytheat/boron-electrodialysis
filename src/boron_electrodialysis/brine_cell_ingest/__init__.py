@@ -10,6 +10,7 @@ from .service import (
     BrineCellIngestService,
     build_canonical_key,
     compute_batch_fingerprint,
+    compute_submission_fingerprint,
     reading_from_mapping,
 )
 
@@ -21,5 +22,6 @@ __all__ = [
     "IngestWindowPolicy",
     "build_canonical_key",
     "compute_batch_fingerprint",
+    "compute_submission_fingerprint",
     "reading_from_mapping",
 ]

@@ -72,6 +72,33 @@ def compute_batch_fingerprint(records: Iterable[BrineCellReading]) -> str:
     return digest.hexdigest()
 
 
+def compute_submission_fingerprint(
+    records_fingerprint: str,
+    window_start_ms: int,
+    window_cutoff_ms: int,
+    polarity_reversed: bool,
+) -> str:
+    """Bind a canonical accepted-records digest to cycle window and polarity rhythm.
+
+    The digest is independent of JSON key order, record ordering, and the
+    ``expected_revision``/``micro_chunk_size`` scheduling controls: retries of
+    the same corrected payload compare equal, while any changed brine value or
+    cycle window produces a different fingerprint and must be rejected as a
+    batch-key content conflict.
+    """
+    envelope = json.dumps(
+        {
+            "window_start_ms": int(window_start_ms),
+            "window_cutoff_ms": int(window_cutoff_ms),
+            "polarity_reversed": bool(polarity_reversed),
+            "records_sha256": str(records_fingerprint),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(envelope.encode("utf-8")).hexdigest()
+
+
 class BrineCellIngestService:
     """Filters, fences, deduplicates, and canonically orders membrane-pair rows."""
 

@@ -49,8 +49,8 @@ PYTHONPATH=src python3 -m boron_electrodialysis.cli serve --host 127.0.0.1 --por
 - `GET /healthz`：健康检查与当前活跃膜堆版本号。
 - `GET /routes`：返回全部已注册路由说明。
 - `GET /api/v1/stacks/revisions`：查询当前 SQLite WAL 账本修订历史、有效结垢隔离记录、精确归约指标与校准权重。
-- `POST /api/v1/stacks/commit`：提交一个周期的膜对遥测集合，支持幂等 `batch_key`、乐观并发 `expected_revision`、电极倒极标记 `polarity_reversed` 与微批切分大小 `micro_chunk_size`。
-- `POST /api/v1/stacks/retract`：对已提交的延迟或异常分片执行精确有理数减法撤回并记录新版本。
+- `POST /api/v1/stacks/commit`：提交一个周期的膜对遥测集合，支持幂等 `batch_key`、乐观并发 `expected_revision`、电极倒极标记 `polarity_reversed` 与微批切分大小 `micro_chunk_size`。同一 `batch_key` 的**相同内容**重试只回放原回执、不重复入账；同一批号携带**改值后内容**重传返回 `409` 内容冲突（需先撤回原批次再传更正数据）。
+- `POST /api/v1/stacks/retract`：对已提交的延迟或异常分片执行撤回；基于存活批次的精确有理分片重放，同步重建脱盐统计、校准权重（含倒极衰减节奏）与结垢隔离单，并记录新版本。
 - `POST /api/v1/stacks/rollback`：将账本与下游归约器、隔离表及权重累加器原子回滚至指定目标版本。
 
 ## 二期演进方向

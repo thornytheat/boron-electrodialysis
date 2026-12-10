@@ -58,7 +58,8 @@ class VoltageAccumService:
         initial_weights: tuple[float, float, float] = (0.50, 0.30, 0.20),
     ) -> None:
         self._config = config or VoltageAccumConfig()
-        self._weights = initial_weights
+        self._initial_weights = tuple(initial_weights)
+        self._weights = self._initial_weights
         self._active_revision = 0
         self._reversal_count = 0
         self._staged_cells = 0
@@ -242,6 +243,58 @@ class VoltageAccumService:
             membrane_revision=membrane_revision,
             polarity_reversed=polarity_reversed,
         )
+
+    def rebuild_from_entries(
+        self,
+        entries: Iterable[tuple[int, ExactStackAccumulator, bool]],
+        terminal_revision: int,
+    ) -> VoltageWeightState:
+        """Replay surviving committed batches to reconstruct post-retraction weights.
+
+        A retraction removes a batch that may have flipped electrode polarity and
+        therefore changed the learning-rate decay rhythm of every later step.
+        Keeping the stale incremental weights would carry the bad batch's
+        gradient *and* its reversal rhythm; a full raw recompute would re-run
+        ingestion/alignment over the entire stream. Replaying the persisted exact
+        per-batch shards through the same microbatch-equal gradient step with the
+        persisted ``polarity_reversed`` flags reproduces the corrected timeline
+        exactly in O(number of batches) aggregate work, and re-registers every
+        revision snapshot so rollback stays coherent. The terminal retraction
+        revision is stamped as a gradient-free marker (a retraction itself is
+        not a polarity reversal).
+        """
+        self._weights = self._initial_weights
+        self._reversal_count = 0
+        self._active_revision = 0
+        self.clear_staged()
+        self._snapshots = {0: self.snapshot_state()}
+
+        last_revision = 0
+        for revision, shard, polarity_reversed in entries:
+            revision = int(revision)
+            if revision <= self._active_revision:
+                raise StaleRevisionError(
+                    f"replay revisions must be strictly ascending, got {revision} after {self._active_revision}"
+                )
+            self.step_from_shards(
+                (shard,),
+                membrane_revision=revision,
+                polarity_reversed=bool(polarity_reversed),
+            )
+            last_revision = revision
+
+        terminal_revision = int(terminal_revision)
+        if terminal_revision < last_revision:
+            raise StaleRevisionError(
+                f"terminal retraction revision {terminal_revision} precedes last replayed revision {last_revision}"
+            )
+        if terminal_revision > self._active_revision:
+            # Gradient-free marker step at the retraction revision; preserves
+            # the rebuilt weights and reversal count while fencing the version.
+            self.commit_step(membrane_revision=terminal_revision, polarity_reversed=False)
+        else:
+            self._snapshots[terminal_revision] = self.snapshot_state()
+        return self.snapshot_state()
 
     def predict_desalination_score(self, report: ReducedStackReport) -> float:
         """Predict calibrated desalination efficiency score from a reduced report."""

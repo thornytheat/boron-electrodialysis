@@ -26,7 +26,14 @@ All seven business modules live under `src/boron_electrodialysis/` with strict a
 
 When a commit fails mid-flight or an operator issues a rollback to `target_revision`, `ElectrodialysisPipeline` executes an atomic rollback across the SQLite WAL store (`membrane_wal_store`) and all three stateful downstream modules (`stack_shard_merge`, `fouling_quarantine`, and `voltage_accum`). Any staged microbatch gradients, newer fouling holds, and newer shard accumulations are discarded, restoring exact bit-level state at `target_revision`.
 
-When a previously committed late shard must be retracted without rolling back later healthy commits, `stack_shard_merge` performs exact rational subtraction over the serialized `ExactStackAccumulator` retrieved from `stack_commits`, eliminating floating-point cancellation residue.
+When a previously committed late or anomalous shard must be retracted without rolling back later healthy commits, the pipeline does **not** rely on subtracting the single shard and leaving the downstream accumulators at their old incremental state. The retraction performs an **exact aggregate replay** of every surviving `stack_commits` row in revision order:
+
+1. `stack_shard_merge` rebuilds its rational accumulator and per-revision snapshots from the losslessly serialized per-batch shards (exact `Fraction` addition; the retracted shard is simply absent).
+2. `voltage_accum` replays each surviving shard through the same microbatch-equal gradient step with the persisted `polarity_reversed` flag. Because the gradient is linear in the shard's exact sums and the microbatch parity proof guarantees one combined-shard step equals the chunked staging path, the rebuilt weights are bit-identical to a pipeline that never saw the bad batch. This also reconstructs the correct polarity-decay rhythm: a retracted reversal no longer decays the learning rate of later healthy cycles.
+3. `fouling_quarantine` rebuilds its merged hard-hold map and revision history from the surviving revisions' persisted `fouling_holds` rows, applying the same quarantine/attenuation merge rule as live evaluation.
+4. The WAL transition marks the key `retracted`, deactivates that revision's holds, and inserts the retraction marker revision carrying the rebuilt signature and weights; the marker revision id equals the in-memory terminal revision, so receipt, ledger, report, and weights never disagree.
+
+This is the system's accuracy-vs-latency adjudication: a full raw recompute would re-run ingestion, alignment, and robust fouling statistics over the entire cell stream and require retaining raw payloads, whereas the replay touches only pre-aggregated exact shards (O(number of committed batches) rational operations plus ledger rows) and keeps the massive-batch throughput and peak-memory profile of the normal commit path. The direct `StackShardMergeService.apply_retraction` exact subtraction primitive remains available for the standalone verifier and single-shard cases.
 
 ## 4. Phase-2 Extension Opportunities
 

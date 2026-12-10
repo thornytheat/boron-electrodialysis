@@ -1,7 +1,9 @@
 """SQLite WAL checkpoint ledger for membrane revisions, stack commits, and holds."""
 
 from .contracts import (
+    BatchContentConflictError,
     CommitReceipt,
+    CommitReplayEntry,
     LedgerStateSnapshot,
     RetractionReceipt,
     RevisionConflictError,
@@ -15,7 +17,9 @@ from .service import (
 )
 
 __all__ = [
+    "BatchContentConflictError",
     "CommitReceipt",
+    "CommitReplayEntry",
     "LedgerStateSnapshot",
     "MembraneWalStoreService",
     "RetractionReceipt",
